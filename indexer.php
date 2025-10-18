@@ -1,33 +1,19 @@
 <?php
-// indexer.php
-// Contiene la lógica para pre-procesamiento de texto y construcción del índice invertido
-
+// indexer.php - VERSIÓN OPTIMIZADA
 /**
  * Normaliza el texto: a minúsculas y elimina la mayoría de la puntuación.
- * @param string $text Contenido del archivo.
- * @return string Texto normalizado.
  */
 function normalize($text) {
-    // Convierte a minúsculas
     $text = mb_strtolower($text, 'UTF-8');
-    
-    // Elimina caracteres que no sean letras, números o espacios
     $text = preg_replace('/[^\p{L}\p{N}\s]+/u', ' ', $text);
-    
-    // Reemplaza múltiples espacios por uno solo
     $text = preg_replace('/\s+/', ' ', $text);
-    
     return trim($text);
 }
 
 /**
- * Indexa un único archivo de texto plano en la base de datos.
- * @param mysqli $conn Conexión a la base de datos.
- * @param string $filePath Ruta temporal del archivo subido.
- * @param string $fileName Nombre original del archivo.
+ * Indexa un único archivo de texto plano en la base de datos - OPTIMIZADO
  */
 function indexFile($conn, $filePath, $fileName) {
-    // Directorio donde se guardarán los archivos (debe existir o crearse)
     $uploadDir = 'uploaded_files/';
     
     // 1. Guardar y Registrar Documento
@@ -37,9 +23,8 @@ function indexFile($conn, $filePath, $fileName) {
     
     $destination = $uploadDir . $fileName;
     
-    // Verificar si el archivo ya existe
     if (file_exists($destination)) {
-        throw new Exception("El archivo '$fileName' ya ha sido indexado. Elimínelo del servidor si desea re-indexar.");
+        throw new Exception("El archivo '$fileName' ya ha sido indexado.");
     }
     
     if (!move_uploaded_file($filePath, $destination)) {
@@ -56,93 +41,114 @@ function indexFile($conn, $filePath, $fileName) {
     $fileContent = file_get_contents($destination);
     $normalizedContent = normalize($fileContent);
     $terms = explode(' ', $normalizedContent);
-    $terms = array_filter($terms); // Eliminar términos vacíos después de la normalización
+    $terms = array_filter($terms);
     
     if (empty($terms)) {
         unlink($destination);
         throw new Exception("El archivo está vacío después de la normalización.");
     }
     
-    // Registrar en documents
-    $totalTerms = count($terms);
-    $stmt = $conn->prepare("INSERT INTO documents (file_name, file_path, total_terms) VALUES (?, ?, ?)");
-    $stmt->bind_param("ssi", $fileName, $destination, $totalTerms);
-    $stmt->execute();
-    $docId = $conn->insert_id;
-    $stmt->close();
+    // INICIAR UNA SOLA TRANSACCIÓN para todo el documento
+    $conn->begin_transaction();
     
-    // Contadores para el índice
-    $termPositions = []; // Almacena {term => [pos1, pos2, ...]}
-    $termFrequency = []; // Almacena {term => tf}
-    
-    // Tokenización y recolección de posiciones/frecuencias
-    $position = 1;
-    foreach ($terms as $term) {
-        if (empty($term)) continue;
-        
-        if (!isset($termPositions[$term])) {
-            $termPositions[$term] = [];
-            $termFrequency[$term] = 0;
-        }
-        
-        $termPositions[$term][] = $position;
-        $termFrequency[$term]++;
-        $position++;
-    }
-    
-    // 2. Construir Diccionario y Postings
-    foreach ($termPositions as $term => $positions) {
-        $termId = 0;
-        
-        // Buscar/Crear término en dictionary (Usamos transacciones para atomicidad)
-        $conn->begin_transaction();
-        
-        $stmt = $conn->prepare("SELECT term_id FROM dictionary WHERE term_index = ?");
-        $stmt->bind_param("s", $term);
+    try {
+        // Registrar en documents
+        $totalTerms = count($terms);
+        $stmt = $conn->prepare("INSERT INTO documents (file_name, file_path, total_terms) VALUES (?, ?, ?)");
+        $stmt->bind_param("ssi", $fileName, $destination, $totalTerms);
         $stmt->execute();
-        $res = $stmt->get_result();
-        $dictRow = $res->fetch_assoc();
+        $docId = $conn->insert_id;
         $stmt->close();
         
-        $tf = $termFrequency[$term];
+        // Contadores para el índice
+        $termPositions = [];
+        $termFrequency = [];
+        $termSnippets = [];
         
-        if ($dictRow) {
-            $termId = $dictRow['term_id'];
-        } else {
-            // Insertar nuevo término
-            $stmt = $conn->prepare("INSERT INTO dictionary (term_index, doc_count, total_frequency) VALUES (?, 0, 0)");
-            $stmt->bind_param("s", $term);
-            $stmt->execute();
-            $termId = $conn->insert_id;
-            $stmt->close();
+        // Tokenización y recolección de posiciones/frecuencias
+        $position = 1;
+        foreach ($terms as $term) {
+            if (empty($term)) continue;
+            
+            if (!isset($termPositions[$term])) {
+                $termPositions[$term] = [];
+                $termFrequency[$term] = 0;
+            }
+            
+            $termPositions[$term][] = $position;
+            $termFrequency[$term]++;
+            
+            // Calcular snippet solo para la primera ocurrencia
+            if (!isset($termSnippets[$term])) {
+                $termLower = mb_strtolower($term, 'UTF-8');
+                $contentLower = mb_strtolower($fileContent, 'UTF-8');
+                $charPos = mb_strpos($contentLower, $termLower);
+                
+                if ($charPos !== false) {
+                    $start = max(0, $charPos - 25);
+                    $snippet = trim(mb_substr($fileContent, $start, 50, 'UTF-8'));
+                    $termSnippets[$term] = str_replace(["\n", "\r"], ' ', $snippet) . '...';
+                } else {
+                    $termSnippets[$term] = '...';
+                }
+            }
+            
+            $position++;
         }
         
-        // Crear Snippet (50 caracteres alrededor de la primera aparición)
-        $termLower = mb_strtolower($term, 'UTF-8');
-        $contentLower = mb_strtolower($fileContent, 'UTF-8');
-        $charPos = mb_strpos($contentLower, $termLower);
-        $snippet = '...';
+        // Preparar statements para inserción masiva
+        $dictSelectStmt = $conn->prepare("SELECT term_id FROM dictionary WHERE term_index = ?");
+        $dictInsertStmt = $conn->prepare("INSERT INTO dictionary (term_index, doc_count, total_frequency) VALUES (?, 0, 0)");
+        $postingStmt = $conn->prepare("INSERT INTO postings (term_id, doc_id, term_frequency, snippet, positions) VALUES (?, ?, ?, ?, ?)");
+        $dictUpdateStmt = $conn->prepare("UPDATE dictionary SET doc_count = doc_count + 1, total_frequency = total_frequency + ? WHERE term_id = ?");
         
-        if ($charPos !== false) {
-            $start = max(0, $charPos - 25);
-            $snippet = trim(mb_substr($fileContent, $start, 50, 'UTF-8'));
-            $snippet = str_replace(array("\n", "\r"), ' ', $snippet) . '...';
+        // 2. Construir Diccionario y Postings de manera eficiente
+        foreach ($termPositions as $term => $positions) {
+            $termId = 0;
+            $tf = $termFrequency[$term];
+            
+            // Buscar/Crear término en dictionary
+            $dictSelectStmt->bind_param("s", $term);
+            $dictSelectStmt->execute();
+            $res = $dictSelectStmt->get_result();
+            $dictRow = $res->fetch_assoc();
+            
+            if ($dictRow) {
+                $termId = $dictRow['term_id'];
+            } else {
+                // Insertar nuevo término
+                $dictInsertStmt->bind_param("s", $term);
+                $dictInsertStmt->execute();
+                $termId = $conn->insert_id;
+            }
+            
+            // Insertar en postings
+            $positionsJson = json_encode($positions);
+            $snippet = $termSnippets[$term] ?? '...';
+            $postingStmt->bind_param("iiiss", $termId, $docId, $tf, $snippet, $positionsJson);
+            $postingStmt->execute();
+            
+            // Actualizar diccionario
+            $dictUpdateStmt->bind_param("ii", $tf, $termId);
+            $dictUpdateStmt->execute();
         }
         
-        // Insertar en postings
-        $positionsJson = json_encode($positions);
-        $stmt = $conn->prepare("INSERT INTO postings (term_id, doc_id, term_frequency, snippet, positions) VALUES (?, ?, ?, ?, ?)");
-        $stmt->bind_param("iiiss", $termId, $docId, $tf, $snippet, $positionsJson);
-        $stmt->execute();
-        $stmt->close();
+        // Cerrar statements
+        $dictSelectStmt->close();
+        $dictInsertStmt->close();
+        $postingStmt->close();
+        $dictUpdateStmt->close();
         
-        // 3. Actualizar Diccionario con las métricas (df y total_frequency)
-        $stmt = $conn->prepare("UPDATE dictionary SET doc_count = doc_count + 1, total_frequency = total_frequency + ? WHERE term_id = ?");
-        $stmt->bind_param("ii", $tf, $termId);
-        $stmt->execute();
-        $stmt->close();
-        
+        // CONFIRMAR TRANSACCIÓN
         $conn->commit();
+        
+    } catch (Exception $e) {
+        // REVERTIR en caso de error
+        $conn->rollback();
+        if (file_exists($destination)) {
+            unlink($destination);
+        }
+        throw $e;
     }
 }
 ?>
