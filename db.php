@@ -62,7 +62,8 @@ function crearTablas($conn) {
             file_name VARCHAR(255) NOT NULL,
             file_path VARCHAR(500) NOT NULL,
             total_terms INT NOT NULL,
-            uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            uploaded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            normalized_text LONGTEXT
         ) ENGINE=InnoDB",
         
         "CREATE TABLE IF NOT EXISTS dictionary (
